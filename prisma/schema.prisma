@@ -1,0 +1,291 @@
+// QERP — ERP for biopharma single-use component & assembly manufacturing
+// NOTE: SQLite does not support Prisma enums, so status/type fields are
+// Strings validated against constants in src/lib/constants.ts.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Master data
+// ---------------------------------------------------------------------------
+
+model Item {
+  id          String  @id @default(cuid())
+  sku         String  @unique
+  name        String
+  description String?
+  // COMPONENT | RAW_MATERIAL | SUBASSEMBLY | ASSEMBLY | CONSUMABLE
+  type        String
+  // EA | M | KG | L | ROLL | SET
+  uom         String  @default("EA")
+  category    String? // e.g. Tubing, Connector, Filter, Bag, Sensor, Manifold
+  // Regulatory / biopharma attributes
+  singleUse         Boolean @default(true)
+  sterile           Boolean @default(false)
+  sterilizationMethod String? // GAMMA | AUTOCLAVE | EO | NONE
+  gmpControlled     Boolean @default(true)
+  shelfLifeDays     Int?
+  reorderPoint      Float   @default(0)
+  standardCost      Float   @default(0)
+  active            Boolean @default(true)
+
+  // Where this item is the parent of a bill of materials
+  bomLines       BomLine[] @relation("ParentBom")
+  // Where this item appears as a component in some BOM
+  usedInBomLines BomLine[] @relation("ComponentBom")
+
+  lots               Lot[]
+  workOrders         WorkOrder[]
+  purchaseOrderLines PurchaseOrderLine[]
+  salesOrderLines    SalesOrderLine[]
+
+  preferredSupplier   Supplier? @relation(fields: [preferredSupplierId], references: [id])
+  preferredSupplierId String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model BomLine {
+  id          String @id @default(cuid())
+  parent      Item   @relation("ParentBom", fields: [parentId], references: [id])
+  parentId    String
+  component   Item   @relation("ComponentBom", fields: [componentId], references: [id])
+  componentId String
+  quantity    Float  @default(1)
+  position    Int    @default(0)
+  notes       String?
+
+  createdAt DateTime @default(now())
+
+  @@unique([parentId, componentId])
+}
+
+model Supplier {
+  id           String  @id @default(cuid())
+  code         String  @unique
+  name         String
+  contactEmail String?
+  phone        String?
+  address      String?
+  approved     Boolean @default(false) // approved vendor list (AVL)
+  qualityRating String? // A | B | C
+
+  items          Item[]
+  purchaseOrders PurchaseOrder[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model Customer {
+  id           String  @id @default(cuid())
+  code         String  @unique
+  name         String
+  contactEmail String?
+  phone        String?
+  address      String?
+
+  salesOrders SalesOrder[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+// ---------------------------------------------------------------------------
+// Inventory & lot traceability
+// ---------------------------------------------------------------------------
+
+model Lot {
+  id           String  @id @default(cuid())
+  lotNumber    String  @unique
+  item         Item    @relation(fields: [itemId], references: [id])
+  itemId       String
+  quantity     Float   @default(0)
+  location     String? // e.g. WH-A, QUARANTINE, PRODUCTION
+  // AVAILABLE | QUARANTINE | RELEASED | REJECTED | CONSUMED | ON_HOLD
+  status       String  @default("QUARANTINE")
+  supplierLot  String? // vendor lot reference for incoming material
+  sterile      Boolean @default(false)
+  expiryDate   DateTime?
+  receivedDate DateTime @default(now())
+
+  // Genealogy: this lot may be produced by a work order...
+  producedByWorkOrder   WorkOrder? @relation("WorkOrderOutput", fields: [producedByWorkOrderId], references: [id])
+  producedByWorkOrderId String?
+  // ...and may be consumed as an input into work orders
+  consumedIn WorkOrderConsumption[]
+
+  batchRecord BatchRecord?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+// ---------------------------------------------------------------------------
+// Production / work orders
+// ---------------------------------------------------------------------------
+
+model WorkOrder {
+  id          String  @id @default(cuid())
+  number      String  @unique
+  item        Item    @relation(fields: [itemId], references: [id])
+  itemId      String
+  quantity    Float   @default(1)
+  // DRAFT | PLANNED | RELEASED | IN_PROGRESS | COMPLETED | CANCELLED
+  status      String  @default("DRAFT")
+  priority    String  @default("NORMAL") // LOW | NORMAL | HIGH
+  dueDate     DateTime?
+  startedAt   DateTime?
+  completedAt DateTime?
+  notes       String?
+
+  // Output lot(s) produced
+  outputLots  Lot[] @relation("WorkOrderOutput")
+  // Components consumed (genealogy)
+  consumptions WorkOrderConsumption[]
+  batchRecord  BatchRecord?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model WorkOrderConsumption {
+  id          String    @id @default(cuid())
+  workOrder   WorkOrder @relation(fields: [workOrderId], references: [id])
+  workOrderId String
+  lot         Lot       @relation(fields: [lotId], references: [id])
+  lotId       String
+  quantity    Float
+
+  createdAt DateTime @default(now())
+
+  @@unique([workOrderId, lotId])
+}
+
+// ---------------------------------------------------------------------------
+// Quality management
+// ---------------------------------------------------------------------------
+
+model BatchRecord {
+  id           String     @id @default(cuid())
+  number       String     @unique
+  workOrder    WorkOrder? @relation(fields: [workOrderId], references: [id])
+  workOrderId  String?    @unique
+  lot          Lot?       @relation(fields: [lotId], references: [id])
+  lotId        String?    @unique
+  // OPEN | IN_REVIEW | RELEASED | REJECTED | ON_HOLD
+  disposition  String     @default("OPEN")
+  reviewedBy   String?
+  approvedBy   String?
+  reviewedAt   DateTime?
+  comments     String?
+
+  checks QualityCheck[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model QualityCheck {
+  id            String      @id @default(cuid())
+  batchRecord   BatchRecord @relation(fields: [batchRecordId], references: [id])
+  batchRecordId String
+  name          String // e.g. Visual Inspection, Integrity Test, Endotoxin
+  specification String?
+  result        String? // measured value / observation
+  // PASS | FAIL | PENDING
+  outcome       String  @default("PENDING")
+  performedBy   String?
+  performedAt   DateTime?
+
+  createdAt DateTime @default(now())
+}
+
+// ---------------------------------------------------------------------------
+// Procurement
+// ---------------------------------------------------------------------------
+
+model PurchaseOrder {
+  id         String   @id @default(cuid())
+  number     String   @unique
+  supplier   Supplier @relation(fields: [supplierId], references: [id])
+  supplierId String
+  // DRAFT | ISSUED | PARTIALLY_RECEIVED | RECEIVED | CANCELLED
+  status     String   @default("DRAFT")
+  orderDate  DateTime @default(now())
+  expectedDate DateTime?
+  notes      String?
+
+  lines PurchaseOrderLine[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model PurchaseOrderLine {
+  id              String        @id @default(cuid())
+  purchaseOrder   PurchaseOrder @relation(fields: [purchaseOrderId], references: [id])
+  purchaseOrderId String
+  item            Item          @relation(fields: [itemId], references: [id])
+  itemId          String
+  quantity        Float
+  received        Float         @default(0)
+  unitPrice       Float         @default(0)
+
+  createdAt DateTime @default(now())
+}
+
+// ---------------------------------------------------------------------------
+// Sales
+// ---------------------------------------------------------------------------
+
+model SalesOrder {
+  id         String   @id @default(cuid())
+  number     String   @unique
+  customer   Customer @relation(fields: [customerId], references: [id])
+  customerId String
+  // DRAFT | CONFIRMED | IN_PRODUCTION | SHIPPED | CANCELLED
+  status     String   @default("DRAFT")
+  orderDate  DateTime @default(now())
+  requiredDate DateTime?
+  notes      String?
+
+  lines SalesOrderLine[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model SalesOrderLine {
+  id           String     @id @default(cuid())
+  salesOrder   SalesOrder @relation(fields: [salesOrderId], references: [id])
+  salesOrderId String
+  item         Item       @relation(fields: [itemId], references: [id])
+  itemId       String
+  quantity     Float
+  shipped      Float      @default(0)
+  unitPrice    Float      @default(0)
+
+  createdAt DateTime @default(now())
+}
+
+// ---------------------------------------------------------------------------
+// Compliance / audit trail (21 CFR Part 11 flavor)
+// ---------------------------------------------------------------------------
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  actor      String   @default("system")
+  action     String // CREATE | UPDATE | DELETE | STATUS_CHANGE | DISPOSITION
+  entityType String
+  entityId   String
+  summary    String
+  createdAt  DateTime @default(now())
+}
